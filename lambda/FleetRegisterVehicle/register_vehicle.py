@@ -1,7 +1,7 @@
 """
 FleetRegisterVehicle — Lambda Function
 ========================================
-Triggered by: HTTP API Gateway (REST POST)
+Triggered by: REST API Gateway (FleetRegisterAPI)
 Endpoint:     POST /prod/register
 Purpose:
   Called by the FleetPro web UI when a dispatcher registers a new truck.
@@ -18,6 +18,13 @@ Purpose:
 SNS Topic: fleet-alerts (arn:aws:sns:us-east-1:215901015799:fleet-alerts)
 
 CORS headers are included so the browser can call this endpoint directly.
+
+NOTE: FleetRegisterAPI is a REST API (not HTTP API v2).
+  REST API events carry the HTTP method at:
+    event['requestContext']['httpMethod']   ← REST API (used here)
+  HTTP API v2 events carry it at:
+    event['requestContext']['http']['method']
+  This function handles both formats for resilience.
 """
 
 import json
@@ -56,6 +63,23 @@ def extract_email(raw: str) -> str:
     return raw.strip()
 
 
+def get_http_method(event: dict) -> str:
+    """
+    Return the HTTP method regardless of whether this is a REST API (v1)
+    or HTTP API (v2) event.
+
+    REST API  → event['requestContext']['httpMethod']
+    HTTP API  → event['requestContext']['http']['method']
+    Direct    → event['httpMethod']  (test invocations)
+    """
+    ctx = event.get('requestContext', {})
+    return (
+        ctx.get('httpMethod')                   # REST API v1  ← FleetRegisterAPI
+        or ctx.get('http', {}).get('method')    # HTTP API v2  (fallback)
+        or event.get('httpMethod', '')           # direct test invocation
+    )
+
+
 def lambda_handler(event, context):
     """
     Expected request body (JSON):
@@ -80,11 +104,7 @@ def lambda_handler(event, context):
     }
     """
     # ── CORS pre-flight (browser OPTIONS request) ─────────────────────────────
-    http_method = (event
-                   .get('requestContext', {})
-                   .get('http', {})
-                   .get('method', ''))
-    if http_method == 'OPTIONS':
+    if get_http_method(event) == 'OPTIONS':
         return {'statusCode': 200, 'headers': CORS_HEADERS, 'body': ''}
 
     try:
@@ -99,9 +119,13 @@ def lambda_handler(event, context):
         driver     = body.get('driver',        '')
         city       = body.get('departureCity', '')
         cargo      = body.get('cargo',         '')
+        plate      = body.get('plate',         '')
+        priority   = body.get('priority',      'normal')
+        client     = body.get('clientName',    '')
 
-        print(f"[INFO] Registering {vehicle_id} — driver: {driver}, "
-              f"from: {city}, cargo: {cargo}, email: {email or 'none'}")
+        print(f"[INFO] Registering {vehicle_id} (plate: {plate}) — "
+              f"driver: {driver}, from: {city}, cargo: {cargo}, "
+              f"priority: {priority}, client: {client}, email: {email or 'none'}")
 
         # ── SNS subscription ──────────────────────────────────────────────────
         email_sent = False
