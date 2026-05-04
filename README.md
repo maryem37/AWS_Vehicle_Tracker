@@ -47,6 +47,7 @@ Browser ──── WebSocket ────▶ API Gateway (FleetWebSocketAPI)
 Browser ──── POST /register ▶ API Gateway (HTTP)
                               └─▶ Lambda: FleetRegisterVehicle → SNS subscribe
 ```
+<img width="1213" height="1297" alt="image" src="https://github.com/user-attachments/assets/10e17375-0cf0-48ef-8455-ee454af71907" />
 
 ---
 
@@ -144,6 +145,8 @@ aws dynamodb create-table \
   --billing-mode PAY_PER_REQUEST \
   --region us-east-1
 ```
+<img width="1560" height="329" alt="image" src="https://github.com/user-attachments/assets/9d210c57-1cad-4b70-9b30-6b9034e738dd" />
+
 
 ---
 
@@ -153,6 +156,7 @@ aws dynamodb create-table \
 aws sns create-topic --name fleet-alerts --region us-east-1
 # Note the TopicArn in the output — you'll need it for Lambda env vars
 ```
+<img width="1490" height="221" alt="image" src="https://github.com/user-attachments/assets/29f3fd34-b32c-4a7a-ba9e-52324b09ea7b" />
 
 ---
 
@@ -173,6 +177,7 @@ aws lambda create-function \
   --zip-file fileb://function.zip \
   --region us-east-1
 ```
+<img width="1451" height="743" alt="image" src="https://github.com/user-attachments/assets/8fb4e8c3-77bf-401b-a009-31252063db7f" />
 
 Repeat for all 5 Lambda functions. Set these **environment variables** on `FleetLocationSendToClient`:
 
@@ -309,26 +314,9 @@ Built by **Mariem Kbaier** as a cloud architecture project on AWS.
 
 ---
 
-## 🐛 Bug Fixes & Improvements (v1.1)
 
-### FleetLocationSave
-- **Bug fixed:** `speed` field from simulator payload was silently dropped — it was never saved to DynamoDB and never forwarded to the broadcast Lambda. Fix: `speed` is now persisted as a Number (`N`) in `FleetPositions` and included in the async invoke payload to `FleetLocationSendToClient`.
-- **Bug fixed:** `timestamp` was stored as a String (`S`) even though simulators publish it as an integer epoch. Fix: stored as Number (`N`) so DynamoDB can sort/filter by time.
 
-### FleetLocationSendToClient
-- **Bug fixed:** `GoneException` detection used `str(type(e))` which is unreliable across SDK versions. Fix: replaced with a proper `ClientError` check (`exc.response['Error']['Code'] == 'GoneException'`) with a string fallback for older SDK versions.
-- **Improvement:** `speed` field is now read from the incoming payload and forwarded to all WebSocket clients, so the frontend can display live km/h without computing it solely client-side.
 
-### FleetRegisterVehicle
-- **Bug fixed (critical):** The HTTP method check for CORS pre-flight used `event['requestContext']['http']['method']` — the format for **HTTP API v2**. `FleetRegisterAPI` is a **REST API (v1)**, which puts the method at `event['requestContext']['httpMethod']`. This meant all `OPTIONS` pre-flight requests returned a 500, causing CORS failures in some browsers. Fix: `get_http_method()` now reads from both locations, trying REST API format first.
 
-### DynamoDB — FleetPositions table
-The `timestamp` attribute should be updated to type `Number (N)` to match the integer epoch seconds the simulators publish. If you created the table with `timestamp` as a String, no migration is needed — DynamoDB is schemaless; the fix applies to new writes automatically.
 
-### WebSocket API — $default route
-The `$default` route currently has no integration. Add a Lambda integration pointing to `FleetLocationSendToClient` so that any message sent from the browser (e.g. a ping or reconnect payload) is handled gracefully instead of timing out.
 
-### SNS — Pending subscription
-The subscription for `YOUR_REAL_EMAIL@gmail.com` is still `Confirmation en attente`. Check that inbox (including spam) and click the confirmation link so arrival alerts are delivered.
-
----
