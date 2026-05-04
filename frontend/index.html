@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<meta name="theme-color" content="#0a0f1e"/>
+<title>FleetPro — Live Tracking</title>
+<!--
+  FleetPro Frontend
+  =================
+  Hosted on:  S3 (s3://fleet-tracker-mariem/index.html)
+  Connects to:
+    - WebSocket API  → wss://5y4i66857g.execute-api.us-east-1.amazonaws.com/production
+    - HTTP API       → https://2is6e2q1wh.execute-api.us-east-1.amazonaws.com/prod/register
+  Map tiles:   CartoDB Dark Matter (via Leaflet.js)
+  Key features:
+    - Live map with animated truck markers (bearing-aware rotation)
+    - Fleet tab: progress bars, ETA, speed per truck
+    - History tab: timestamped event log
+    - Add tab: register new truck + subscribe client email to SNS
+    - Browser simulator: new trucks animate in-browser without needing CloudShell
+    - WebSocket auto-reconnect with exponential backoff
+-->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+:root {
+  --bg:#0a0f1e; --surface:#111827; --surface2:#1a2235;
+  --border:rgba(99,179,237,0.15); --accent:#3b82f6; --accent2:#06b6d4;
+  --green:#10b981; --orange:#f59e0b; --red:#ef4444;
+  --text:#e2e8f0; --muted:#64748b; --card-bg:rgba(17,24,39,0.95);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Syne',sans-serif;background:var(--bg);color:var(--text);height:100vh;overflow:hidden}
+.topbar{position:fixed;top:0;left:0;right:0;z-index:1000;background:rgba(10,15,30,0.95);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;height:56px;gap:12px}
+.logo{font-size:18px;font-weight:800;letter-spacing:-.5px;color:#fff;flex:1}
+.logo span{color:var(--accent2)}
+.conn-pill{font-family:'JetBrains Mono',monospace;font-size:11px;padding:4px 10px;border-radius:20px;display:flex;align-items:center;gap:6px;background:var(--surface2);border:1px solid var(--border)}
+.conn-dot{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.conn-dot.live{background:var(--green);animation:pulse 2s infinite}
+.conn-dot.error{background:var(--red)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.notif-btn{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;cursor:pointer;font-size:18px;position:relative}
+.notif-badge{position:absolute;top:-4px;right:-4px;background:var(--red);color:#fff;font-size:10px;font-weight:700;border-radius:10px;padding:1px 5px;display:none}
+.tabs{position:fixed;bottom:0;left:0;right:0;z-index:1000;background:rgba(10,15,30,0.97);backdrop-filter:blur(12px);border-top:1px solid var(--border);display:flex}
+.tab-btn{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:10px 4px;cursor:pointer;border:none;background:transparent;color:var(--muted);font-family:'Syne',sans-serif;font-size:10px;font-weight:600;transition:color .2s}
+.tab-btn.active{color:var(--accent2)}
+.tab-btn svg{width:22px;height:22px}
+.tab-bar-line{position:absolute;bottom:0;height:2px;background:var(--accent2);transition:left .3s cubic-bezier(.34,1.56,.64,1);width:25%}
+.view{position:fixed;top:56px;left:0;right:0;bottom:64px;overflow:hidden;display:none}
+#view-add,#view-fleet,#view-history{overflow-y:auto}
+.view.active{display:block}
+#map{width:100%;height:100%}
+.trucks-overlay{position:absolute;top:8px;left:8px;right:8px;z-index:500;display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+.trucks-overlay::-webkit-scrollbar{display:none}
+.truck-card{min-width:160px;background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:10px 12px;cursor:pointer;flex-shrink:0;backdrop-filter:blur(8px);transition:border-color .2s}
+.truck-card:hover{border-color:var(--accent2)}
+.truck-card-id{font-size:11px;font-weight:700;color:var(--accent2);font-family:'JetBrains Mono',monospace}
+.truck-card-driver{font-size:12px;font-weight:600;margin:2px 0}
+.truck-card-meta{font-size:10px;color:var(--muted)}
+.truck-card-speed{font-size:14px;font-weight:800;color:var(--green)}
+.truck-arrived{border-color:var(--green)!important}
+.fleet-view{padding:12px;display:flex;flex-direction:column;gap:10px}
+.fleet-card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px}
+.fleet-card-header{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.truck-avatar{width:40px;height:40px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-size:18px}
+.fleet-card-title{flex:1}
+.fleet-card-title h3{font-size:14px;font-weight:700}
+.fleet-card-title p{font-size:11px;color:var(--muted);font-family:'JetBrains Mono',monospace}
+.status-badge{font-size:10px;font-weight:700;padding:3px 8px;border-radius:20px;background:rgba(16,185,129,.15);color:var(--green);border:1px solid rgba(16,185,129,.3)}
+.status-badge.arrived{background:rgba(59,130,246,.15);color:var(--accent);border-color:rgba(59,130,246,.3)}
+.progress-track{background:var(--surface2);border-radius:4px;height:6px;margin:8px 0}
+.progress-fill{height:100%;border-radius:4px;transition:width 1s ease;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+.fleet-meta-row{display:flex;gap:12px;flex-wrap:wrap}
+.fleet-meta-item{font-size:11px;color:var(--muted)}
+.fleet-meta-item strong{color:var(--text);font-weight:600;display:block}
+.history-view{padding:12px;display:flex;flex-direction:column;gap:8px}
+.history-item{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:flex;gap:12px;align-items:flex-start}
+.history-dot{width:10px;height:10px;border-radius:50%;background:var(--accent2);flex-shrink:0;margin-top:4px}
+.history-label{font-size:13px;font-weight:600}
+.history-meta{font-size:11px;color:var(--muted);font-family:'JetBrains Mono',monospace;margin-top:2px}
+.add-view{padding:16px 16px 80px}
+.add-view h2{font-size:20px;font-weight:800;margin-bottom:4px}
+.add-view p{font-size:13px;color:var(--muted);margin-bottom:20px}
+.form-group{margin-bottom:14px}
+.form-label{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px;display:block}
+.form-input,.form-select{width:100%;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;color:var(--text);font-family:'Syne',sans-serif;font-size:14px;outline:none;transition:border-color .2s}
+.form-input:focus,.form-select:focus{border-color:var(--accent2)}
+.form-select option{background:var(--surface)}
+.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.btn-primary{width:100%;background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;border-radius:12px;padding:14px;color:#fff;font-family:'Syne',sans-serif;font-size:15px;font-weight:700;cursor:pointer;margin-top:8px;transition:opacity .2s}
+.btn-primary:active{opacity:.8}
+.btn-primary:disabled{opacity:.5;cursor:not-allowed}
+.form-section{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px}
+.form-section h3{font-size:14px;font-weight:700;margin-bottom:14px;color:var(--accent2)}
+.success-banner{background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);border-radius:12px;padding:14px;text-align:center;display:none;margin-top:12px}
+.success-banner.show{display:block;animation:fadeIn .4s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+.sns-info{background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.2);border-radius:10px;padding:12px;margin-top:8px;font-size:12px;color:var(--muted);line-height:1.5}
+.sns-info strong{color:var(--accent)}
+.notif-panel{position:fixed;top:56px;right:0;width:min(320px,100vw);bottom:64px;background:var(--surface);border-left:1px solid var(--border);z-index:900;transform:translateX(100%);transition:transform .3s ease;overflow-y:auto}
+.notif-panel.open{transform:translateX(0)}
+.notif-panel-header{padding:16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.notif-panel-header h3{font-size:16px;font-weight:700}
+.close-btn{background:none;border:none;color:var(--muted);font-size:20px;cursor:pointer}
+.notif-list{padding:12px;display:flex;flex-direction:column;gap:8px}
+.notif-item{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;gap:10px}
+.notif-icon{font-size:20px;flex-shrink:0}
+.notif-title{font-size:13px;font-weight:600}
+.notif-desc{font-size:11px;color:var(--muted);margin-top:2px}
+.notif-time{font-size:10px;color:var(--accent2);margin-top:4px;font-family:'JetBrains Mono',monospace}
+.notif-empty{text-align:center;padding:40px 20px;color:var(--muted);font-size:13px}
+.toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 20px;font-size:13px;font-weight:600;opacity:0;transition:all .3s ease;z-index:2000;white-space:nowrap}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.success{border-color:var(--green);color:var(--green)}
+.toast.info{border-color:var(--accent2);color:var(--accent2)}
+.leaflet-popup-content-wrapper{background:var(--surface)!important;border:1px solid var(--border)!important;border-radius:12px!important;color:var(--text)!important;box-shadow:0 8px 32px rgba(0,0,0,.5)!important}
+.leaflet-popup-tip{background:var(--surface)!important}
+.popup-content h4{font-size:13px;font-weight:700;color:var(--accent2);margin-bottom:6px}
+.popup-content p{font-size:12px;color:var(--muted);margin:2px 0}
+.popup-content strong{color:var(--text)}
+#debug-bar{position:absolute;bottom:8px;left:8px;right:8px;z-index:600;background:rgba(10,15,30,0.88);border:1px solid rgba(99,179,237,.18);border-radius:8px;padding:5px 12px;font-size:11px;font-family:'JetBrains Mono',monospace;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap}
+#debug-bar span{color:var(--accent2)}
+</style>
+</head>
+<body>
+
+<!-- TOP BAR -->
+<div class="topbar">
+  <div class="logo">Fleet<span>Pro</span></div>
+  <div class="conn-pill">
+    <div class="conn-dot" id="connDot"></div>
+    <span id="connLabel">Connecting…</span>
+  </div>
+  <button class="notif-btn" onclick="toggleNotifPanel()">
+    🔔<span class="notif-badge" id="notifBadge">0</span>
+  </button>
+</div>
+
+<!-- NOTIFICATIONS PANEL -->
+<div class="notif-panel" id="notifPanel">
+  <div class="notif-panel-header">
+    <h3>🔔 Alerts</h3>
+    <button class="close-btn" onclick="toggleNotifPanel()">✕</button>
+  </div>
+  <div class="notif-list" id="notifList">
+    <div class="notif-empty">No alerts yet.<br>Arrival notifications appear here.</div>
+  </div>
+</div>
+
+<!-- VIEWS -->
+<div class="view active" id="view-map">
+  <div id="map"></div>
+  <div class="trucks-overlay" id="trucksOverlay"></div>
+  <div id="map-waiting" style="position:absolute;bottom:50px;left:50%;transform:translateX(-50%);background:rgba(10,15,30,0.9);border:1px solid rgba(245,158,11,.4);border-radius:10px;padding:8px 16px;font-size:12px;color:#f59e0b;backdrop-filter:blur(8px);white-space:nowrap;z-index:500">
+    ⏳ Waiting for truck data — start your 3 simulators in CloudShell
+  </div>
+  <div id="debug-bar">
+    WS:&nbsp;<span id="db-ws">connecting…</span>
+    &nbsp;|&nbsp; Msgs:&nbsp;<span id="db-msgs">0</span>
+    &nbsp;|&nbsp; Trucks:&nbsp;<span id="db-trucks">0</span>
+    &nbsp;|&nbsp; Last:&nbsp;<span id="db-last">—</span>
+  </div>
+</div>
+
+<div class="view" id="view-fleet">
+  <div class="fleet-view" id="fleetView">
+    <div style="text-align:center;padding:40px;color:var(--muted)">Start simulators to see fleet data…</div>
+  </div>
+</div>
+
+<div class="view" id="view-history">
+  <div class="history-view" id="historyView">
+    <div style="text-align:center;padding:40px 20px;color:var(--muted);font-size:13px">Trip events appear here as trucks move.</div>
+  </div>
+</div>
+
+<div class="view" id="view-add">
+  <div class="add-view">
+    <h2>+ Add Vehicle</h2>
+    <p>Register a new truck and notify the client when it arrives.</p>
+    <div class="form-section">
+      <h3>🚛 Vehicle Info</h3>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">Vehicle ID</label>
+          <input class="form-input" id="f_id" placeholder="truck-004"/>
+        </div>
+        <div class="form-group">
+          <label class="form-label">License Plate</label>
+          <input class="form-input" id="f_plate" placeholder="123 TU 456"/>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Driver Name</label>
+        <input class="form-input" id="f_driver" placeholder="Ahmed Ben Ali"/>
+      </div>
+    </div>
+    <div class="form-section">
+      <h3>📦 Trip Details</h3>
+      <div class="form-group">
+        <label class="form-label">Departure City</label>
+        <select class="form-select" id="f_city">
+          <option>Sfax</option><option>Sousse</option><option>Bizerte</option>
+          <option>Gabès</option><option>Kairouan</option><option>Nabeul</option><option>Monastir</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Cargo Type</label>
+        <select class="form-select" id="f_cargo">
+          <option>Electronics</option><option>Textiles</option><option>Food Products</option>
+          <option>Medical Supplies</option><option>Auto Parts</option><option>Industrial Equipment</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Priority</label>
+        <select class="form-select" id="f_priority">
+          <option value="normal">Normal</option>
+          <option value="urgent">🔴 Urgent</option>
+          <option value="high">🟠 High</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-section">
+      <h3>📧 Client Notification (SNS)</h3>
+      <div class="form-group">
+        <label class="form-label">Client Name</label>
+        <input class="form-input" id="f_client" placeholder="Client Company Name"/>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Client Email</label>
+        <input class="form-input" id="f_email" type="email" placeholder="client@example.com"/>
+      </div>
+      <div class="sns-info">
+        <strong>📧 How it works:</strong><br>
+        1️⃣ AWS sends "Confirm subscription" email immediately — client must click it once.<br>
+        2️⃣ FleetPro sends arrival email automatically when truck reaches Tunis Airport.
+      </div>
+    </div>
+    <button class="btn-primary" onclick="addVehicle()">🚛 Register Vehicle &amp; Notify Client</button>
+    <div class="success-banner" id="successBanner">✅ Vehicle registered!</div>
+  </div>
+</div>
+
+<!-- BOTTOM TABS -->
+<div class="tabs">
+  <div class="tab-bar-line" id="tabLine"></div>
+  <button class="tab-btn active" onclick="switchTab('map',0)" id="tab-map">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11l19-9-9 19-2-8-8-2z"/></svg>Live Map
+  </button>
+  <button class="tab-btn" onclick="switchTab('fleet',1)" id="tab-fleet">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="3" width="15" height="13" rx="1"/><path d="M16 8h4l3 3v5h-7V8z"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>Fleet
+  </button>
+  <button class="tab-btn" onclick="switchTab('history',2)" id="tab-history">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12,6 12,12 16,14"/></svg>History
+  </button>
+  <button class="tab-btn" onclick="switchTab('add',3)" id="tab-add">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>Add
+  </button>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// ══════════════════════════════════════════════════════════════════════
+// CONFIG — update these if you redeploy the API Gateway stages
+// ══════════════════════════════════════════════════════════════════════
+const WS_URL     = 'wss://5y4i66857g.execute-api.us-east-1.amazonaws.com/production';
+const LAMBDA_URL = 'https://2is6e2q1wh.execute-api.us-east-1.amazonaws.com/prod/register';
+const AIRPORT    = { lat: 36.8510, lng: 10.2272 };
+const ARRIVAL_KM = 3.0;   // km from airport → truck counts as "arrived"
+
+// Pre-loaded metadata for the 3 default trucks (matches simulator identities)
+const TRUCK_META = {
+  'truck-001': { driver:'Ahmed Ben Ali',    cargo:'Electronics',   from:'Sfax',    color:'#3b82f6', startLat:34.7400, startLng:10.7600 },
+  'truck-002': { driver:'Mohamed Trabelsi', cargo:'Textiles',      from:'Sousse',  color:'#06b6d4', startLat:35.8245, startLng:10.6346 },
+  'truck-003': { driver:'Karim Mansour',    cargo:'Food Products', from:'Bizerte', color:'#10b981', startLat:37.2744, startLng:9.8739  },
+};
+
+// ══════════════════════════════════════════════════════════════════════
+// BROWSER SIMULATOR
+// Used when a new truck is added via the "Add" tab — simulates movement
+// in the browser without needing a CloudShell process or IoT certs.
+// Real trucks (truck-001/002/003) are driven by simulator/*.py via MQTT.
+// ══════════════════════════════════════════════════════════════════════
+const CITY_COORDS = {
+  'Sfax':    { lat:34.7400, lng:10.7600 },
+  'Sousse':  { lat:35.8245, lng:10.6346 },
+  'Bizerte': { lat:37.2744, lng:9.8739  },
+  'Gabès':   { lat:33.8833, lng:10.0833 },
+  'Kairouan':{ lat:35.6781, lng:10.0963 },
+  'Nabeul':  { lat:36.4561, lng:10.7376 },
+  'Monastir':{ lat:35.7643, lng:10.8113 }
+};
+let browserSimulators = {};
+
+function startBrowserSimulator(id, city) {
+  if (browserSimulators[id]) return;
+  const start = CITY_COORDS[city] || CITY_COORDS['Sfax'];
+  const end   = { lat: AIRPORT.lat, lng: AIRPORT.lng };
+  const steps = 300;
+  let step = 0;
+  showToast(`🚛 ${id} simulator started!`, 'success');
+  const fakeT = Date.now() - 3100;
+  prevPositions[id] = { lat: start.lat + (end.lat - start.lat)*(-1/steps), lng: start.lng + (end.lng - start.lng)*(-1/steps), t: fakeT, speed: 0 };
+  setTimeout(() => {
+    processTruckData({ deviceId: id, latitude: start.lat + (Math.random()-0.5)*0.002, longitude: start.lng + (Math.random()-0.5)*0.002 });
+  }, 200);
+  const simState = { id, city, step, steps, startTime: Date.now() };
+  sessionStorage.setItem('sim_' + id, JSON.stringify(simState));
+  const interval = setInterval(() => {
+    step++;
+    const t = step / steps;
+    processTruckData({ deviceId: id, latitude: start.lat + (end.lat-start.lat)*t + (Math.random()-0.5)*0.003, longitude: start.lng + (end.lng-start.lng)*t + (Math.random()-0.5)*0.003 });
+    if (step >= steps) { clearInterval(interval); delete browserSimulators[id]; showToast(`✅ ${id} arrived!`, 'success'); }
+  }, 3000);
+  browserSimulators[id] = interval;
+}
+
+function startBrowserSimulatorFromStep(id, city, fromStep, totalSteps) {
+  if (browserSimulators[id]) return;
+  const start = CITY_COORDS[city] || CITY_COORDS['Sfax'];
+  const end = { lat: AIRPORT.lat, lng: AIRPORT.lng };
+  let step = fromStep;
+  prevPositions[id] = { lat: start.lat + (end.lat-start.lat)*(fromStep/totalSteps), lng: start.lng + (end.lng-start.lng)*(fromStep/totalSteps), t: Date.now()-3000, speed: 0 };
+  const interval = setInterval(() => {
+    step++;
+    const t = step / totalSteps;
+    processTruckData({ deviceId: id, latitude: start.lat+(end.lat-start.lat)*t+(Math.random()-0.5)*0.003, longitude: start.lng+(end.lng-start.lng)*t+(Math.random()-0.5)*0.003 });
+    const ss = JSON.parse(sessionStorage.getItem('sim_'+id)||'{}');
+    if (ss.id) { ss.step=step; sessionStorage.setItem('sim_'+id, JSON.stringify(ss)); }
+    if (step >= totalSteps) { clearInterval(interval); delete browserSimulators[id]; sessionStorage.removeItem('sim_'+id); showToast(`✅ ${id} arrived!`, 'success'); }
+  }, 3000);
+  browserSimulators[id] = interval;
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// STATE
+// ══════════════════════════════════════════════════════════════════════
+let ws, wsRetries=0, msgCount=0, map;
+let trucks={}, markers={}, routeLines={}, historyLog=[], notifications=[], notifCount=0, prevPositions={}, animFrames={};
+
+// ══════════════════════════════════════════════════════════════════════
+// MAP — CartoDB dark tiles, zoom level 7 shows all 3 cities + airport
+// ══════════════════════════════════════════════════════════════════════
+function initMap() {
+  map = L.map('map', { zoomControl:false }).setView([36.0, 10.2], 7);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+    { attribution:'©OpenStreetMap ©CartoDB', maxZoom:18 }).addTo(map);
+  L.control.zoom({ position:'bottomright' }).addTo(map);
+
+  // Airport destination marker
+  L.marker([AIRPORT.lat, AIRPORT.lng], { icon: L.divIcon({
+    html:`<div style="position:relative"><div style="background:#f59e0b;width:18px;height:18px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 18px #f59e0b88"></div><div style="position:absolute;left:22px;top:-3px;background:rgba(10,15,30,.9);color:#f59e0b;font-size:11px;font-weight:700;padding:2px 8px;border-radius:5px;white-space:nowrap;border:1px solid rgba(245,158,11,.4)">✈️ Tunis Airport</div></div>`,
+    iconSize:[18,18], iconAnchor:[9,9]
+  })}).addTo(map).bindPopup('<div class="popup-content"><h4>✈️ Tunis-Carthage Airport</h4><p>Destination for all trucks</p></div>');
+
+  // Departure city pins + dashed static route lines for all 3 trucks
+  Object.entries(TRUCK_META).forEach(([id, meta]) => {
+    L.marker([meta.startLat, meta.startLng], { icon: L.divIcon({
+      html:`<div style="position:relative"><div style="background:${meta.color};width:14px;height:14px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 10px ${meta.color}88"></div><div style="position:absolute;left:18px;top:-4px;background:rgba(10,15,30,.88);color:#fff;font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px;white-space:nowrap;border:1px solid ${meta.color}55">${meta.from}</div></div>`,
+      iconSize:[14,14], iconAnchor:[7,7]
+    })}).addTo(map).bindPopup(`<div class="popup-content"><h4>🏙️ ${meta.from} — ${id.toUpperCase()}</h4><p>👤 ${meta.driver}</p><p>📦 ${meta.cargo}</p></div>`);
+    L.polyline([[meta.startLat, meta.startLng],[AIRPORT.lat, AIRPORT.lng]],
+      { color:meta.color, weight:2, opacity:0.35, dashArray:'7,9' }).addTo(map);
+  });
+  setTimeout(() => map.invalidateSize(), 150);
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// WEBSOCKET — connects to API Gateway WebSocket API
+// Auto-reconnects with exponential backoff (max 15s)
+// ══════════════════════════════════════════════════════════════════════
+function connectWS() {
+  dbSet('db-ws','connecting…');
+  try { ws = new WebSocket(WS_URL); } catch(e) { scheduleReconnect(); return; }
+  ws.onopen = () => { wsRetries=0; document.getElementById('connDot').className='conn-dot live'; document.getElementById('connLabel').textContent='Live'; dbSet('db-ws','connected ✓'); };
+  ws.onclose = (e) => { document.getElementById('connDot').className='conn-dot error'; document.getElementById('connLabel').textContent='Reconnecting…'; dbSet('db-ws',`closed (${e.code})`); scheduleReconnect(); };
+  ws.onerror = () => { dbSet('db-ws','error'); ws.close(); };
+  ws.onmessage = (e) => {
+    msgCount++; dbSet('db-msgs', msgCount); dbSet('db-last', new Date().toLocaleTimeString());
+    try {
+      const raw = JSON.parse(e.data);
+      const data = typeof raw.body === 'string' ? JSON.parse(raw.body) : raw;
+      if (data && data.deviceId) processTruckData(data);
+    } catch(err) { console.warn('WS parse error:', err, e.data); }
+  };
+}
+function scheduleReconnect() { wsRetries++; setTimeout(connectWS, Math.min(3000*wsRetries, 15000)); }
+
+// ══════════════════════════════════════════════════════════════════════
+// TRUCK DATA PROCESSING
+// Called both by WebSocket messages (real trucks) and browser simulator
+// ══════════════════════════════════════════════════════════════════════
+function processTruckData(data) {
+  const id  = data.deviceId;
+  const lat = parseFloat(data.latitude  || data.lat);
+  const lng = parseFloat(data.longitude || data.lng || data.long);
+  if (isNaN(lat) || isNaN(lng)) { console.warn('Bad coords:', data); return; }
+  const now = Date.now();
+  const prev = prevPositions[id];
+  let speed = 0;
+  if (prev) {
+    const dtHours = (now - prev.t) / 3600000;
+    const ds = haversine(prev.lat, prev.lng, lat, lng);
+    speed = dtHours > 0 ? Math.round(ds / dtHours) : 0;
+    if (speed > 150) speed = prev.speed || 0;  // clamp GPS noise spikes
+  }
+  prevPositions[id] = { lat, lng, t: now, speed };
+  const meta   = TRUCK_META[id] || { driver:id, cargo:'In Transit', from:'—', color:'#8b5cf6', startLat:lat, startLng:lng };
+  if (!TRUCK_META[id]) TRUCK_META[id] = meta;
+  const distKm = haversine(lat, lng, AIRPORT.lat, AIRPORT.lng);
+  const arrived = distKm < ARRIVAL_KM;
+  if (arrived && (!trucks[id] || !trucks[id].arrived)) triggerArrivalNotif(id, meta);
+  trucks[id] = { id, lat, lng, speed, meta, arrived, distKm };
+  dbSet('db-trucks', Object.keys(trucks).length);
+  const wb = document.getElementById('map-waiting');
+  if (wb) wb.style.display = 'none';
+  historyLog.unshift({ id, time: new Date().toLocaleTimeString(), msg: arrived ? `${id} arrived at Tunis Airport ✅` : `${id} — ${lat.toFixed(4)},${lng.toFixed(4)} @ ${speed}km/h`, icon: arrived ? '✅' : '📍' });
+  if (historyLog.length > 200) historyLog.pop();
+  updateMapMarker(id, lat, lng, meta, speed, arrived, distKm);
+  updateUI();
+}
+
+function haversine(lat1,lng1,lat2,lng2) {
+  const R=6371, r=Math.PI/180;
+  const dL=(lat2-lat1)*r, dG=(lng2-lng1)*r;
+  return R*2*Math.asin(Math.sqrt(Math.sin(dL/2)**2+Math.cos(lat1*r)*Math.cos(lat2*r)*Math.sin(dG/2)**2));
+}
+
+function triggerArrivalNotif(id, meta) {
+  notifications.unshift({ icon:'✅', title:`${id.toUpperCase()} Arrived`, desc:`${meta.driver} delivered ${meta.cargo} from ${meta.from}`, time:new Date().toLocaleTimeString() });
+  notifCount++;
+  document.getElementById('notifBadge').textContent = notifCount;
+  document.getElementById('notifBadge').style.display = 'block';
+  renderNotifPanel();
+  showToast(`✅ ${id.toUpperCase()} arrived at Tunis Airport!`, 'success');
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// MAP MARKER — animated smooth movement + bearing-aware truck rotation
+// ══════════════════════════════════════════════════════════════════════
+function updateMapMarker(id, lat, lng, meta, speed, arrived, distKm) {
+  const color = meta.color || '#3b82f6';
+  const prevP = prevPositions[id];
+  let bearing = 0;
+  if (prevP && (prevP.lat !== lat || prevP.lng !== lng)) {
+    const dLng = (lng-prevP.lng)*Math.PI/180, lat1=prevP.lat*Math.PI/180, lat2=lat*Math.PI/180;
+    bearing = (Math.atan2(Math.sin(dLng)*Math.cos(lat2), Math.cos(lat1)*Math.sin(lat2)-Math.sin(lat1)*Math.cos(lat2)*Math.cos(dLng))*180/Math.PI+360)%360;
+  }
+  const icon = arrived
+    ? L.divIcon({ html:`<div style="font-size:28px;filter:drop-shadow(0 0 8px #10b981);text-align:center;line-height:1">✅</div>`, iconSize:[30,30], iconAnchor:[15,15] })
+    : L.divIcon({ html:`<div style="position:relative;width:56px;height:64px"><div style="position:absolute;top:-22px;left:50%;transform:translateX(-50%);background:rgba(10,15,30,.95);color:${color};font-size:10px;font-weight:900;padding:3px 7px;border-radius:6px;white-space:nowrap;border:1px solid ${color};font-family:monospace;box-shadow:0 0 8px ${color}88">${speed>0?speed+'km/h':'...'}</div><div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%) rotate(${bearing}deg);font-size:36px;filter:drop-shadow(0 0 10px ${color});transition:transform 0.8s ease">🚛</div></div>`, iconSize:[56,64], iconAnchor:[28,32] });
+  const popup=`<div class="popup-content"><h4>🚛 ${id.toUpperCase()}</h4><p>👤 <strong>${meta.driver}</strong></p><p>📦 <strong>${meta.cargo}</strong></p><p>🏙️ From: <strong>${meta.from}</strong></p><p>⚡ Speed: <strong>${speed} km/h</strong></p><p>📍 Distance: <strong>${distKm.toFixed(1)} km</strong></p><p>${arrived?'✅ <strong style="color:#10b981">ARRIVED</strong>':'🟢 En route'}</p></div>`;
+  if (markers[id]) {
+    const oldPos = markers[id].getLatLng();
+    if (animFrames[id]) clearInterval(animFrames[id]);
+    let step=0;
+    animFrames[id] = setInterval(() => {
+      step++; const t=step/20;
+      markers[id].setLatLng([oldPos.lat+(lat-oldPos.lat)*t, oldPos.lng+(lng-oldPos.lng)*t]);
+      if (step>=20) { clearInterval(animFrames[id]); markers[id].setIcon(icon).setPopupContent(popup); }
+    }, 150);
+  } else { markers[id]=L.marker([lat,lng],{icon}).addTo(map).bindPopup(popup); }
+  if (routeLines[id]) map.removeLayer(routeLines[id]);
+  if (!arrived) routeLines[id]=L.polyline([[lat,lng],[AIRPORT.lat,AIRPORT.lng]], { color, weight:2.5, opacity:0.55, dashArray:'6,6' }).addTo(map);
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// UI UPDATES
+// ══════════════════════════════════════════════════════════════════════
+function updateUI() {
+  document.getElementById('trucksOverlay').innerHTML = Object.values(trucks).map(t=>`
+    <div class="truck-card ${t.arrived?'truck-arrived':''}" onclick="focusTruck('${t.id}')">
+      <div class="truck-card-id">${t.id.toUpperCase()}</div>
+      <div class="truck-card-driver">${t.meta.driver}</div>
+      <div class="truck-card-meta">${t.meta.cargo} · ${t.meta.from}</div>
+      <div class="truck-card-speed">${t.arrived?'✅ Arrived':t.speed+' km/h'}</div>
+    </div>`).join('');
+  const fv=document.getElementById('fleetView');
+  if (!Object.keys(trucks).length) { fv.innerHTML='<div style="text-align:center;padding:40px;color:var(--muted)">Waiting for truck data…</div>'; }
+  else { fv.innerHTML=Object.values(trucks).map(t=>{
+    const m=t.meta, total=haversine(m.startLat||t.lat,m.startLng||t.lng,AIRPORT.lat,AIRPORT.lng);
+    const pct=Math.min(100,Math.round((1-t.distKm/total)*100));
+    const eta=t.speed>0?Math.round((t.distKm/t.speed)*60):0;
+    return `<div class="fleet-card"><div class="fleet-card-header"><div class="truck-avatar">🚛</div><div class="fleet-card-title"><h3>${m.driver}</h3><p>${t.id.toUpperCase()} · ${m.from}</p></div><span class="status-badge ${t.arrived?'arrived':''}">${t.arrived?'Arrived':'En Route'}</span></div><div class="progress-track"><div class="progress-fill" style="width:${t.arrived?100:pct}%"></div></div><div class="fleet-meta-row"><div class="fleet-meta-item"><strong>${t.arrived?'✅ Done':t.speed+' km/h'}</strong>Speed</div><div class="fleet-meta-item"><strong>${t.distKm.toFixed(1)} km</strong>To Airport</div><div class="fleet-meta-item"><strong>${t.arrived?'—':eta+' min'}</strong>ETA</div><div class="fleet-meta-item"><strong>${m.cargo}</strong>Cargo</div></div></div>`;
+  }).join('');}
+  const hv=document.getElementById('historyView');
+  if (historyLog.length) hv.innerHTML=historyLog.map(h=>`
+    <div class="history-item"><div class="history-dot" style="${h.icon==='✅'?'background:var(--green)':''}"></div><div class="history-content"><div class="history-label">${h.icon} ${h.msg}</div><div class="history-meta">${h.time}</div></div></div>`).join('');
+}
+
+function focusTruck(id) {
+  const t=trucks[id]; if(!t)return;
+  switchTab('map',0); map.setView([t.lat,t.lng],12,{animate:true}); markers[id]?.openPopup();
+}
+
+function switchTab(name,idx) {
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+  document.getElementById('view-'+name).classList.add('active');
+  document.getElementById('tab-'+name).classList.add('active');
+  document.getElementById('tabLine').style.left=(idx*25)+'%';
+  if(name==='map') setTimeout(()=>map.invalidateSize(),50);
+}
+
+function toggleNotifPanel() {
+  document.getElementById('notifPanel').classList.toggle('open');
+  notifCount=0; document.getElementById('notifBadge').style.display='none';
+}
+function renderNotifPanel() {
+  const list=document.getElementById('notifList');
+  list.innerHTML=notifications.length
+    ? notifications.map(n=>`<div class="notif-item"><div class="notif-icon">${n.icon}</div><div><div class="notif-title">${n.title}</div><div class="notif-desc">${n.desc}</div><div class="notif-time">${n.time}</div></div></div>`).join('')
+    : '<div class="notif-empty">No alerts yet.</div>';
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// ADD VEHICLE — registers truck + subscribes client email to SNS
+// ══════════════════════════════════════════════════════════════════════
+async function addVehicle() {
+  const id=document.getElementById('f_id').value.trim(), plate=document.getElementById('f_plate').value.trim();
+  const driver=document.getElementById('f_driver').value.trim(), city=document.getElementById('f_city').value;
+  const cargo=document.getElementById('f_cargo').value, priority=document.getElementById('f_priority').value;
+  const client=document.getElementById('f_client').value.trim(), email=document.getElementById('f_email').value.trim();
+  if(!id||!driver){showToast('Fill Vehicle ID and Driver name','info');return;}
+  if(email&&!email.includes('@')){showToast('Enter a valid email','info');return;}
+  const btn=document.querySelector('.btn-primary'); btn.disabled=true; btn.textContent='⏳ Registering…';
+  const cityC=CITY_COORDS[city]||CITY_COORDS['Sfax'];
+  TRUCK_META[id]={ driver, cargo, from:city, priority, color:['#8b5cf6','#ec4899','#f59e0b','#14b8a6'][Object.keys(TRUCK_META).length%4], startLat:cityC.lat, startLng:cityC.lng };
+
+  // ── Auto-generate & download a real MQTT simulator script for this truck ──
+  // The dispatcher can run it in CloudShell with the truck's IoT certificates.
+  // The script fetches a real road route via OSRM and publishes to IoT Core.
+  const CITY_COORDS_CLI = {
+    'Sfax':    [34.7400, 10.7600], 'Sousse':  [35.8245, 10.6346],
+    'Bizerte': [37.2744,  9.8739], 'Gabès':   [33.8833, 10.0833],
+    'Kairouan':[35.6781, 10.0963], 'Nabeul':  [36.4561, 10.7376],
+    'Monastir':[35.7643, 10.8113]
+  };
+  const cc = CITY_COORDS_CLI[city] || CITY_COORDS_CLI['Sfax'];
+  const simScript = `#!/usr/bin/env python3
+# Auto-generated simulator for ${id} — ${driver} from ${city}
+# Run in AWS CloudShell:  python3 simulator_${id}.py
+# Requirements:           pip install paho-mqtt
+import paho.mqtt.client as mqtt, ssl, json, time, urllib.request
+
+DEVICE_ID = '${id}'
+CERT_DIR  = '/home/cloudshell-user/fleet-certs/${id}'   # update if certs are elsewhere
+CA        = '/home/cloudshell-user/fleet-certs/AmazonRootCA1.pem'
+ENDPOINT  = 'ale9jqnpy68e6-ats.iot.us-east-1.amazonaws.com'
+TOPIC     = 'fleet/location'
+
+# Fetch real driving route from OSRM (Tunisian road network)
+start = '${cc[1]},${cc[0]}'           # lng,lat of ${city}
+end   = '10.2272,36.8510'             # lng,lat of Tunis Airport
+url   = f'http://router.project-osrm.org/route/v1/driving/{start};{end}?overview=full&geometries=geojson&steps=false'
+print(f'[${id}] Fetching real road route: ${city} → Tunis Airport...')
+try:
+    resp   = urllib.request.urlopen(url, timeout=10)
+    data   = json.loads(resp.read())
+    coords = data['routes'][0]['geometry']['coordinates']   # list of [lng, lat]
+    print(f'[${id}] Route loaded: {len(coords)} GPS waypoints')
+except Exception as e:
+    print(f'[${id}] OSRM failed ({e}), using straight-line fallback')
+    steps  = 80
+    coords = [[${cc[1]}+(10.2272-${cc[1]})*i/steps, ${cc[0]}+(36.8510-${cc[0]})*i/steps] for i in range(steps+1)]
+
+# Connect to IoT Core via MQTT + TLS
+client = mqtt.Client(client_id=DEVICE_ID)
+client.tls_set(
+    ca_certs  = CA,
+    certfile  = f'{CERT_DIR}/certificate.pem.crt',
+    keyfile   = f'{CERT_DIR}/private.pem.key',
+    tls_version = ssl.PROTOCOL_TLSv1_2
+)
+client.connect(ENDPOINT, 8883)
+client.loop_start()
+print(f'[${id}] Connected — starting trip from ${city}! 🚛')
+
+for i, (lng, lat) in enumerate(coords):
+    payload = json.dumps({
+        'deviceId':  DEVICE_ID,
+        'latitude':  round(lat, 6),
+        'longitude': round(lng, 6),
+        'timestamp': int(time.time())
+    })
+    client.publish(TOPIC, payload)
+    print(f'  [{i+1}/{len(coords)}] lat={round(lat,4)}, lng={round(lng,4)}')
+    time.sleep(3)
+
+# Keep broadcasting arrival position
+print(f'\\n✅ [${id}] ARRIVED at Tunis Airport!')
+while True:
+    client.publish(TOPIC, json.dumps({'deviceId': DEVICE_ID, 'latitude': 36.8510, 'longitude': 10.2272, 'timestamp': int(time.time())}))
+    time.sleep(10)
+`;
+  // Trigger browser download of the generated script
+  const _blob = new Blob([simScript], { type: 'text/plain' });
+  const _url  = URL.createObjectURL(_blob);
+  const _a    = document.createElement('a');
+  _a.href = _url; _a.download = `simulator_${id}.py`; _a.click();
+  URL.revokeObjectURL(_url);
+  showToast(`📥 simulator_${id}.py downloaded — run it in CloudShell!`, 'info');
+
+  // Also start the in-browser animation as a visual fallback while real simulator loads
+  startBrowserSimulator(id, city);
+  let ok=false;
+  try{const r=await fetch(LAMBDA_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'register_vehicle',vehicleId:id,plate,driver,departureCity:city,cargo,priority,clientName:client||'Client',clientEmail:email})});const d=await r.json();ok=d.success;}catch(e){console.warn('Lambda:',e);}
+  notifications.unshift({icon:email?(ok?'📧':'⚠️'):'🚛',title:`${id.toUpperCase()} Registered`,desc:`${driver} · ${cargo} from ${city}`,time:new Date().toLocaleTimeString()});
+  notifCount++; document.getElementById('notifBadge').textContent=notifCount; document.getElementById('notifBadge').style.display='block'; renderNotifPanel();
+  const banner=document.getElementById('successBanner');
+  banner.innerHTML=email&&ok?`✅ Registered! <small style="color:var(--accent2)">📧 Confirmation sent to ${email}</small>`:'✅ Vehicle registered!';
+  banner.classList.add('show'); showToast(ok?'✅ Registered & email sent!':'✅ Vehicle added',ok?'success':'info');
+  btn.disabled=false; btn.textContent='🚛 Register Vehicle & Notify Client';
+  ['f_id','f_plate','f_driver','f_client','f_email'].forEach(x=>document.getElementById(x).value='');
+  setTimeout(()=>banner.classList.remove('show'),6000);
+}
+
+function showToast(msg,type='info'){const el=document.createElement('div');el.className=`toast ${type}`;el.textContent=msg;document.body.appendChild(el);setTimeout(()=>el.classList.add('show'),10);setTimeout(()=>{el.classList.remove('show');setTimeout(()=>el.remove(),300)},3500);}
+function dbSet(id,val){const el=document.getElementById(id);if(el)el.textContent=val;}
+
+// ══════════════════════════════════════════════════════════════════════
+// BOOT
+// ══════════════════════════════════════════════════════════════════════
+initMap();
+connectWS();
+
+// Resume any in-progress browser simulators after a page refresh
+setTimeout(() => {
+  Object.keys(sessionStorage).forEach(key => {
+    if (key.startsWith('sim_')) {
+      try {
+        const s=JSON.parse(sessionStorage.getItem(key));
+        if (s&&s.id&&s.city&&!browserSimulators[s.id]) {
+          const elapsed=Math.floor((Date.now()-s.startTime)/3000);
+          const resume=Math.min(elapsed, s.steps-1);
+          if (resume < s.steps) { showToast(`♻️ Resuming ${s.id}`, 'info'); startBrowserSimulatorFromStep(s.id, s.city, resume, s.steps); }
+          else sessionStorage.removeItem(key);
+        }
+      } catch(e) { sessionStorage.removeItem(key); }
+    }
+  });
+}, 2000);
+renderNotifPanel();
+</script>
+</body>
+</html>
