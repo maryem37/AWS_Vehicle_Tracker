@@ -3,6 +3,16 @@
 A serverless, real-time truck tracking dashboard built with **6 AWS services**.  
 Trucks publish GPS coordinates via IoT Core → the map updates live in every browser tab via WebSocket → clients receive an email the moment their shipment arrives.
 
+
+
+
+
+
+
+
+https://github.com/user-attachments/assets/8b3f35c5-3206-43b9-871c-1e04f8f4ece2
+
+
 ---
 
 ## 📸 Architecture Overview
